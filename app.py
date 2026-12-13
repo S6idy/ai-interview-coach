@@ -9,17 +9,38 @@ from google.genai import types
 from gtts import gTTS
 from pypdf import PdfReader
 
-# 1. .env फाइल से सुरक्षित API Key लोड करें
+st.set_page_config(page_title="AI Interview Pro V3", page_icon="🎙️", layout="wide")
+
+# 1. सुरक्षित API Key लोड करें (Secrets, .env, या Sidebar से)
 load_dotenv()
-API_KEY = os.getenv("GEMINI_API_KEY")
+API_KEY = None
+
+try:
+    if "GEMINI_API_KEY" in st.secrets:
+        API_KEY = st.secrets["GEMINI_API_KEY"]
+except Exception:
+    pass
 
 if not API_KEY:
-    st.error("⚠️ GEMINI_API_KEY नहीं मिली! कृपया अपने फोल्डर में .env फाइल बनाकर उसमें अपनी Key डालें।")
-    st.stop()
+    API_KEY = os.getenv("GEMINI_API_KEY")
+
+with st.sidebar:
+    st.header("🔑 API Setup")
+    manual_key = st.text_input(
+        "Gemini API Key:",
+        value=API_KEY if API_KEY else "",
+        type="password"
+    )
+    if manual_key:
+        API_KEY = manual_key.strip()
+        st.success("✅ API Key Ready!")
+    else:
+        st.warning("⚠️ कृपया अपनी Gemini API Key यहाँ डालें।")
+        st.stop()
 
 client = genai.Client(api_key=API_KEY)
 
-# 2. लोकल डेटाबेस (SQLite) सेटअप - प्रोग्रेस सेव करने के लिए
+# 2. लोकल डेटाबेस (SQLite) सेटअप
 conn = sqlite3.connect("interview_history.db", check_same_thread=False)
 c = conn.cursor()
 c.execute('''
@@ -33,7 +54,6 @@ c.execute('''
 ''')
 conn.commit()
 
-st.set_page_config(page_title="AI Interview Pro V3", page_icon="🎙️", layout="wide")
 st.title("🎙️ AI Mock Interview & Communication Coach (V3)")
 
 if "messages" not in st.session_state:
@@ -43,8 +63,9 @@ if "started" not in st.session_state:
 if "resume_text" not in st.session_state:
     st.session_state.resume_text = ""
 
-# --- SIDEBAR ---
+# --- SIDEBAR SETTINGS ---
 with st.sidebar:
+    st.divider()
     st.header("1. Interview Settings")
     target_role = st.selectbox(
         "Target Exam / Job:",
@@ -84,11 +105,14 @@ Rules:
 """
 
 def speak_text(text):
-    lang_code = "hi" if "Hinglish" in language else "en"
-    tts = gTTS(text=text, lang=lang_code, slow=False)
-    fp = io.BytesIO()
-    tts.write_to_fp(fp)
-    st.audio(fp.getvalue(), format="audio/mp3", autoplay=True)
+    try:
+        lang_code = "hi" if "Hinglish" in language else "en"
+        tts = gTTS(text=text, lang=lang_code, slow=False)
+        fp = io.BytesIO()
+        tts.write_to_fp(fp)
+        st.audio(fp.getvalue(), format="audio/mp3", autoplay=True)
+    except Exception:
+        pass
 
 # --- 3 TABS ---
 tab1, tab2, tab3 = st.tabs(["🎤 Live Mock Interview", "⚡ 60-Sec Communication Gym", "📈 My Progress & History"])
@@ -97,14 +121,18 @@ with tab1:
     if not st.session_state.started:
         st.info("👈 बाईं तरफ अपना Role चुनें (और चाहें तो Resume अपलोड करें), फिर नीचे बटन दबाएं।")
         if st.button("▶️ Start Mock Interview", type="primary"):
-            st.session_state.started = True
-            res = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents="Start the interview now. Greet briefly and ask your first question.",
-                config=types.GenerateContentConfig(system_instruction=system_instruction)
-            )
-            st.session_state.messages.append({"role": "assistant", "content": res.text})
-            st.rerun()
+            try:
+                with st.spinner("Interviewer जुड़ रहे हैं..."):
+                    res = client.models.generate_content(
+                        model="gemini-2.5-flash",
+                        contents="Start the interview now. Greet briefly and ask your first question.",
+                        config=types.GenerateContentConfig(system_instruction=system_instruction)
+                    )
+                    st.session_state.started = True
+                    st.session_state.messages.append({"role": "assistant", "content": res.text})
+                    st.rerun()
+            except Exception as e:
+                st.error(f"❌ API Error: {e}")
 
     for i, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
@@ -122,90 +150,33 @@ with tab1:
             text_value = st.chat_input("या यहाँ टाइप करें...")
 
         if audio_value is not None:
-            audio_bytes = audio_value.read()
-            if "last_audio" not in st.session_state or st.session_state.last_audio != audio_bytes:
+            audio_bytes = audio_value.getvalue()
+            audio_mime = audio_value.type if audio_value.type else "audio/wav"
+            
+            if len(audio_bytes) > 1000 and ("last_audio" not in st.session_state or st.session_state.last_audio != audio_bytes):
                 st.session_state.last_audio = audio_bytes
                 with st.spinner("AI आपकी आवाज़ और कॉन्फिडेंस सुन रहा है..."):
-                    chat_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
-                    response = client.models.generate_content(
-                        model="gemini-2.5-flash",
-                        contents=[
-                            f"Conversation so far:\n{chat_history}\n\nListen to the candidate's audio answer. First, write '[Transcript of what candidate said]' in 1 line, then respond as the interviewer with the next question.",
-                            types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
-                        ],
-                        config=types.GenerateContentConfig(system_instruction=system_instruction)
-                    )
-                    st.session_state.messages.append({"role": "user", "content": "🎤 *(Voice Answer Submitted)*"})
-                    st.session_state.messages.append({"role": "assistant", "content": response.text})
-                    st.rerun()
+                    try:
+                        chat_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
+                        response = client.models.generate_content(
+                            model="gemini-2.5-flash",
+                            contents=[
+                                f"Conversation so far:\n{chat_history}\n\nListen to the candidate's audio answer. First, write '[Transcript: what candidate said]' in 1 line, then respond as the interviewer with the next question.",
+                                types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime)
+                            ],
+                            config=types.GenerateContentConfig(system_instruction=system_instruction)
+                        )
+                        st.session_state.messages.append({"role": "user", "content": "🎤 *(Voice Answer Submitted)*"})
+                        st.session_state.messages.append({"role": "assistant", "content": response.text})
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Audio Error ({audio_mime}): {e}")
 
         if text_value:
             st.session_state.messages.append({"role": "user", "content": text_value})
-            chat_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
-            response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=f"Conversation so far:\n{chat_history}\n\nRespond as the interviewer and ask the next question.",
-                config=types.GenerateContentConfig(system_instruction=system_instruction)
-            )
-            st.session_state.messages.append({"role": "assistant", "content": response.text})
-            st.rerun()
-
-        if len(st.session_state.messages) >= 4:
-            st.divider()
-            if st.button("📊 Finish Interview & Save Scorecard", type="primary"):
-                with st.spinner("आपका स्कोरकार्ड तैयार और सेव हो रहा है..."):
-                    transcript = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
-                    eval_prompt = f"""
-                    Evaluate this mock interview for {target_role}. Give a detailed report:
-                    1. **Overall Score:** X/10
-                    2. **Communication & Fluency:** X/10
-                    3. **Content & Knowledge:** X/10
-                    4. **Key Mistakes & Filler Words:** List specific weaknesses.
-                    5. **Ideal Sample Answer:** Rewrite their weakest answer professionally.
-                    
-                    Transcript:
-                    {transcript}
-                    """
-                    report = client.models.generate_content(model="gemini-2.5-flash", contents=eval_prompt)
-                    
-                    # डेटाबेस में सेव करें
-                    now = datetime.datetime.now().strftime("%d-%b-%Y %I:%M %p")
-                    c.execute("INSERT INTO history (date, role, strictness, report) VALUES (?, ?, ?, ?)",
-                              (now, target_role, strictness, report.text))
-                    conn.commit()
-                    
-                    st.success("🎉 Interview Completed & Saved to History!")
-                    st.markdown(report.text)
-
-with tab2:
-    st.subheader("⚡ 60-Second Extempore Speaking Test")
-    topic = st.selectbox("टॉपिक चुनें:", [
-        "Is Artificial Intelligence a threat or opportunity for youth?",
-        "Social Media: Boon or Bane for Students?",
-        "Why should we hire you over other candidates?",
-        "Work from Home vs Work from Office"
-    ])
-    gym_audio = st.audio_input("Record your 1-minute speech:")
-    if gym_audio is not None:
-        if st.button("🔍 Analyze My Speaking"):
-            with st.spinner("Analyzing fluency, WPM, and filler words..."):
-                g_bytes = gym_audio.read()
-                gym_res = client.models.generate_content(
+            try:
+                chat_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
+                response = client.models.generate_content(
                     model="gemini-2.5-flash",
-                    contents=[
-                        f"Analyze this spoken response on the topic '{topic}'. Give: 1) Exact Transcript, 2) Estimated Words Per Minute (WPM), 3) Count of filler words (um, uh, like, etc.), 4) Confidence & Clarity rating out of 10, 5) 3 tips to improve.",
-                        types.Part.from_bytes(data=g_bytes, mime_type="audio/wav")
-                    ]
-                )
-                st.markdown(gym_res.text)
-
-with tab3:
-    st.subheader("📈 Past Interviews & Saved Scorecards")
-    c.execute("SELECT id, date, role, strictness, report FROM history ORDER BY id DESC")
-    rows = c.fetchall()
-    if not rows:
-        st.info("अभी तक कोई इंटरव्यू सेव नहीं हुआ है। पहला इंटरव्यू पूरा करके 'Finish Interview & Save Scorecard' दबाएं!")
-    else:
-        for row in rows:
-            with st.expander(f"🗓️ {row[1]} | 🎯 {row[2]} ({row[3]})"):
-                st.markdown(row[4])
+                    contents=f"Conversation so far:\n{chat_history}\n\nRespond as the interviewer and ask the next question.",
+                    config=types.GenerateContentConfig(system_instruction=system
